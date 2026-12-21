@@ -1,3 +1,5 @@
+Connection state note: after a target connect, the target is reported as `connected + halted` because `cortexm_attach()` halts the CPU. To run the code, call POST /target/resume (the web UI 'Resume' button); only then does `target_execution` report `running`. Do not assume 'connected' means 'running'.
+
 # MagicLink
 
 基于 ESP32-S3 的远程多功能调试器。通过 Wi-Fi 将目标设备的烧录、GDB 调试、日志和实时数据观测提供给浏览器及命令行工具，首个适配目标为 STM32F407。
