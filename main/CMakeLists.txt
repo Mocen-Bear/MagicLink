@@ -1,3 +1,3 @@
-idf_component_register(SRCS "main.c"
+idf_component_register(SRCS "main.c" "rom_sched_ptr.c"
                     INCLUDE_DIRS "."
                     REQUIRES nvs_flash magiclink_debug magiclink_network magiclink_services magiclink_web magiclink_ota)
