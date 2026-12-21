@@ -1,0 +1,3 @@
+idf_component_register(SRCS "main.c"
+                    INCLUDE_DIRS "."
+                    REQUIRES nvs_flash magiclink_debug magiclink_network magiclink_services magiclink_web magiclink_ota)
