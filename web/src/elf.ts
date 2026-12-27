@@ -29,8 +29,12 @@ export function parseElf(buffer: ArrayBuffer): Segment[] {
       mem = d.getUint32(p + 20, true);
     if (len > mem || file + len > d.byteLength) fail('段长度无效');
     if (!len) continue;
-    if (addr < 0x08000000 || addr + len > 0x08200000 || addr + len <= addr)
-      fail('无法确定合法 STM32 Flash 加载地址');
+    if (addr < 0x08000000 || addr >= 0x20000000 || addr + len > 0x08200000 || addr + len <= addr) {
+      // Non-Flash segment: RAM (.rtt_cb at 0x20008000, loader-produced .bss,
+      // or a physical-address alias).  parseElf is the Flashing view only, so
+      // skip these; flash-rtt.mjs reads RAM PT_LOAD segments separately.
+      continue;
+    }
     result.push({
       id: 0,
       address: '0x' + addr.toString(16),
@@ -39,15 +43,35 @@ export function parseElf(buffer: ArrayBuffer): Segment[] {
   }
   result.sort((a, b) => Number(a.address) - Number(b.address));
   if (!result.length) fail('没有可烧录的 Flash 段');
-  result.forEach((s, i) => {
-    s.id = i + 1;
-    if (
-      i &&
-      Number(result[i - 1].address) + result[i - 1].data.length >
-        Number(s.address)
-    )
+  // validate non-overlap within the Flash-only view
+  for (let i = 1; i < result.length; i++)
+    if (Number(result[i - 1].address) + result[i - 1].data.length > Number(result[i].address))
       fail('Flash 段重叠');
-  });
+  result.forEach((s, i) => { s.id = i + 1; });
+  return result;
+}
+/**
+ * Extract RAM-resident PT_LOAD segments (e.g. .rtt_cb at 0x20008000) for
+ * direct /memory/write.  Mirrors parseElf's header parsing but selects only
+ * segments whose address is in the 0x20000000 RAM window.
+ */
+export function parseRamSegments(buffer: ArrayBuffer): Segment[] {
+  const d = new DataView(buffer), u8 = new Uint8Array(buffer);
+  const off = d.getUint32(28, true), size = d.getUint16(42, true), count = d.getUint16(44, true);
+  if (size < 32 || off + size * count > d.byteLength) throw Error('程序头损坏');
+  const result: Segment[] = [];
+  for (let i = 0; i < count; i++) {
+    const p = off + i * size;
+    if (d.getUint32(p, true) !== 1) continue;
+    const file = d.getUint32(p + 4, true), addr = d.getUint32(p + 12, true);
+    const len = d.getUint32(p + 16, true), mem = d.getUint32(p + 20, true);
+    if (len > mem || file + len > d.byteLength) throw Error('段长度无效');
+    if (!len) continue;
+    if (addr < 0x20000000 || addr >= 0x20100000) continue; // only RAM
+    result.push({ id: 0, address: '0x' + addr.toString(16), data: u8.slice(file, file + len) });
+  }
+  result.sort((a, b) => Number(a.address) - Number(b.address));
+  result.forEach((s, i) => { s.id = i + 1; });
   return result;
 }
 export async function manifest(segments: Segment[]) {

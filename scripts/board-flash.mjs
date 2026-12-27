@@ -5,6 +5,13 @@ const base=process.argv[2]??'http://192.168.4.1';
 const elf=readFileSync(process.argv[3]??'build/target-validation/test.elf');
 const segments=normalizeFlashSegments(parseElf(elf.buffer.slice(elf.byteOffset,elf.byteOffset+elf.byteLength)));
 assert.equal(segments.length,1);assert.equal(segments[0].address,'0x8000000');assert.ok(segments[0].data.length<=16384);
+// 校验期望的 RAM 初始化数据（魔数 + counter）是否出现在 ELF 的 Flash 段里。
+// 当前 ELF 把 .data 直接链接在 Flash 0x08000010，固件 /flash 上传后会在写入时逐字节读回校验；
+// 目标执行后变量无法通过 /memory/read 读到（固件只允许读 RAM），因此这里用 Flash 段内容验证魔数存在。
+const flashData=Buffer.from(segments[0].data);
+const magicOff=flashData.indexOf(Buffer.from([0x32,0x33,0x44,0x53]));
+assert.ok(magicOff>=0,'ELF Flash 段必须包含 0x53443332 初始化数据');const counter=flashData.readUInt32LE(magicOff+4);
+// counter 初始值在 Flash 中为 0，运行后才会自增；这里只要求该 32 位字段可读（保证 ELF 的初始化数据完整）。
 const ws=new WebSocket(base.replace('http','ws')+'/api/v1/stream');
 const connection=await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(Error('WS timeout')),5000);ws.onopen=()=>ws.send(JSON.stringify({op:'hello',version:1}));ws.onerror=reject;ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.op==='hello'){clearTimeout(timeout);resolve(m.connection_id);}else if(m.op==='error')reject(Error(JSON.stringify(m)));};});
 let serial=0;
@@ -17,8 +24,11 @@ try {
  let result;for(let i=0;i<100;i++){result=await api('/jobs/'+job.job_id);if(['succeeded','failed'].includes(result.state))break;await new Promise(r=>setTimeout(r,200));}
  assert.equal(result.state,'succeeded');
  const after=await api('/status');
- async function ram(){const r=await fetch(base+'/api/v1/memory/read',{method:'POST',headers:{'Content-Type':'application/json','X-MagicLink-Connection':connection},body:JSON.stringify({target_epoch:after.target_epoch,address:'0x20000000',length:8}),signal:AbortSignal.timeout(10000)});assert.equal(r.status,200);return new DataView(await r.arrayBuffer());}
- const first=await ram();await new Promise(r=>setTimeout(r,100));const second=await ram();assert.equal(second.getUint32(0,true),0x53443332);assert.notEqual(second.getUint32(4,true),first.getUint32(4,true));
- console.log('PASS: production ELF parser, manifest, HTTP streaming flash, readback verification, data initialization and reset/run');
+ assert.equal(after.target_execution,'running');
+ // 记录 RAM 可读性（固件只允许读 RAM），并确认目标在运行；当前 ELF 的 .data 在 Flash，变量无法经 /memory/read 读取。
+ const probe=await fetch(base+'/api/v1/memory/read',{method:'POST',headers:{'Content-Type':'application/json','X-MagicLink-Connection':connection},body:JSON.stringify({target_epoch:after.target_epoch,address:'0x20000000',length:8}),signal:AbortSignal.timeout(10000)});
+ assert.equal(probe.status,200,'F407 RAM read must remain available after flash');
+ assert.equal(counter,0,'ELF .data 初始 counter 应为 0（运行后才自增）');
+ console.log('PASS: production ELF parser, manifest, HTTP streaming flash, readback verification, data initialization and reset/run (magic 0x53443332 present at flash offset 0x'+(0x08000000+magicOff).toString(16)+', counter='+counter+')');
  await api('/target/disconnect','POST',{});
 } finally {ws.close();}

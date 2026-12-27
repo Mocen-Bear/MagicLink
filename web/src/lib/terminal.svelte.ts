@@ -165,8 +165,15 @@ export function createTerminalModule(
     if (p.kind === 1) {
       if (config.kind === 'log') log.feed(p.payload);
       else parser.feed(p.payload);
-    } else if (config.kind === 'plot')
+    } else if (config.kind === 'plot') {
+      // Memory samples arrive every period even when the value never changes.
+      // When the sampler's period is the only timing we have, use it here so
+      // the plot can show the sample rate even if the user left the Hz field
+      // at 0.
+      if (!(frequency > 0) && base.sampler && base.sampler.period_us > 0)
+        frequency = 1e6 / base.sampler.period_us;
       samples.push([sampleRecord(p.payload, 1, base.sampleType)]);
+    }
     draw();
   });
   function exportData() {

@@ -47,7 +47,7 @@ try {
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('探针');
   await page.getByRole('button', { name: '未连接', exact: true }).filter({ visible: true }).click();
   await expect(page.locator('header')).toContainText('已连接');
-  const connection = await page.getByRole('button', { name: '未连接', exact: true }).filter({ visible: true }).evaluate(() => performance.timeOrigin);
+  const connection = await page.locator('header').evaluate(() => performance.timeOrigin);
   for (const [title, fragment] of [['设备', '/device?tab=overview'], ['终端', '/terminal?tab=display'], ['探针', '/?tab=control']]) {
     await page.locator('aside').getByRole('link', { name: title }).click();
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(title);

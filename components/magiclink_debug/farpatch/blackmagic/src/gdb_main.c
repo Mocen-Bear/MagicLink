@@ -907,6 +907,32 @@ static void handle_z_packet(const gdb_packet_s *const packet)
 
 	if (read_dec32(packet->data + 1U, &rest, &type, ',') && read_hex32(rest, &rest, &addr, ',') &&
 		read_dec32(rest, NULL, &len, READ_HEX_NO_FOLLOW)) {
+		/*
+		 * GDB numbers Z packets as: 0 = hardware breakpoint, 1 = software breakpoint,
+		 * 2 = write watchpoint, 3 = read watchpoint, 4 = access watchpoint. Translate
+		 * that into the internal target_breakwatch_e ordering, which lists the two
+		 * breakpoint kinds the other way around.
+		 */
+		switch (type) {
+		case 0U:
+			type = TARGET_BREAK_HARD;
+			break;
+		case 1U:
+			type = TARGET_BREAK_SOFT;
+			break;
+		case 2U:
+			type = TARGET_WATCH_WRITE;
+			break;
+		case 3U:
+			type = TARGET_WATCH_READ;
+			break;
+		case 4U:
+			type = TARGET_WATCH_ACCESS;
+			break;
+		default:
+			gdb_put_packet_error(1U);
+			return;
+		}
 		int ret = 0;
 		if (packet->data[0] == 'Z')
 			ret = target_breakwatch_set(cur_target, type, addr, len);

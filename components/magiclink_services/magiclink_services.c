@@ -721,6 +721,13 @@ static esp_err_t status(httpd_req_t *req) {
                           debug.owner == MAGICLINK_OWNER_WS    ? "websocket"
                           : debug.owner == MAGICLINK_OWNER_GDB ? "gdb"
                                                                : "none");
+  portENTER_CRITICAL(&session_lock);
+  unsigned observers = 0;
+  for (int i = 0; i < 4; i++)
+    if (sessions[i] && sessions[i]->hello && sessions[i]->observer)
+      observers++;
+  portEXIT_CRITICAL(&session_lock);
+  cJSON_AddNumberToObject(o, "observer_count", observers);
   return json_reply(req, "200 OK", o);
 }
 static esp_err_t network_get(httpd_req_t *req) {

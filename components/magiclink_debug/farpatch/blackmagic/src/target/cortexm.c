@@ -512,35 +512,30 @@ bool cortexm_probe(adiv5_access_port_s *ap)
 	return true;
 }
 
-bool cortexm_attach(target_s *target)
+static void cortexm_setup_breakwatch_hw(target_s *const target)
 {
-	adiv5_access_port_s *ap = cortex_ap(target);
-	/* Mark the DP as being in fault so error recovery will switch to this core when in multi-drop mode */
-	ap->dp->fault = 1;
-	cortexm_priv_s *priv = target->priv;
-
-	/* Clear any pending fault condition (and switch to this core) */
-	target_check_error(target);
-
-	/* Try to halt the core, and then check that it worked (which also resets the halt reason) */
-	target_halt_request(target);
-	const target_halt_reason_e halt_result = target_halt_poll(target, NULL);
-	/* If we failed to halt the target somehow, bail */
-	if (halt_result == TARGET_HALT_ERROR || halt_result == TARGET_HALT_RUNNING)
-		return false;
-
-	/* Request halt on reset */
-	target_mem32_write32(target, CORTEXM_DEMCR, priv->demcr);
+	cortexm_priv_s *const priv = target->priv;
 
 	/* Find out how many breakpoint slots there are */
 	priv->base.breakpoints_available = CORTEX_MAX_BREAKPOINTS;
-	const uint32_t flash_break_cfg = target_mem32_read32(target, CORTEXM_FPB_CTRL);
+	uint32_t flash_break_cfg = target_mem32_read32(target, CORTEXM_FPB_CTRL);
 	/*
 	 * Extract and reconstruct the full NUM_CODE 7-bit value so we don't break and do bad things on
 	 * parts with higher slot counts
 	 */
-	const uint8_t breakpoints = (uint8_t)(((flash_break_cfg & CORTEXM_FPB_CTRL_NUM_CODE_H) >> 8U) |
+	uint8_t breakpoints = (uint8_t)(((flash_break_cfg & CORTEXM_FPB_CTRL_NUM_CODE_H) >> 8U) |
 		((flash_break_cfg & CORTEXM_FPB_CTRL_NUM_CODE_L) >> 4U));
+	if (breakpoints == 0U) {
+		/*
+		 * A debugger attaching mid-session can race the FPB_ENABLE write, or a target that was
+		 * detached without stopping never had it set. Writing the enable bit is key-protected
+		 * and the slot count is read-only, so enable once and re-read before giving up.
+		 */
+		target_mem32_write32(target, CORTEXM_FPB_CTRL, CORTEXM_FPB_CTRL_KEY | CORTEXM_FPB_CTRL_ENABLE);
+		flash_break_cfg = target_mem32_read32(target, CORTEXM_FPB_CTRL);
+		breakpoints = (uint8_t)(((flash_break_cfg & CORTEXM_FPB_CTRL_NUM_CODE_H) >> 8U) |
+			((flash_break_cfg & CORTEXM_FPB_CTRL_NUM_CODE_L) >> 4U));
+	}
 	/* If there are less breakpoints than we have slots for, then truncate the number of slots we use */
 	if (breakpoints < priv->base.breakpoints_available)
 		priv->base.breakpoints_available = breakpoints;
@@ -566,6 +561,29 @@ bool cortexm_attach(target_s *target)
 
 	/* Flash Patch Control Register: set ENABLE */
 	target_mem32_write32(target, CORTEXM_FPB_CTRL, CORTEXM_FPB_CTRL_KEY | CORTEXM_FPB_CTRL_ENABLE);
+}
+
+bool cortexm_attach(target_s *target)
+{
+	adiv5_access_port_s *ap = cortex_ap(target);
+	/* Mark the DP as being in fault so error recovery will switch to this core when in multi-drop mode */
+	ap->dp->fault = 1;
+	cortexm_priv_s *priv = target->priv;
+
+	/* Clear any pending fault condition (and switch to this core) */
+	target_check_error(target);
+
+	/* Try to halt the core, and then check that it worked (which also resets the halt reason) */
+	target_halt_request(target);
+	const target_halt_reason_e halt_result = target_halt_poll(target, NULL);
+	/* If we failed to halt the target somehow, bail */
+	if (halt_result == TARGET_HALT_ERROR || halt_result == TARGET_HALT_RUNNING)
+		return false;
+
+	/* Request halt on reset */
+	target_mem32_write32(target, CORTEXM_DEMCR, priv->demcr);
+
+	cortexm_setup_breakwatch_hw(target);
 
 	(void)target_mem32_read32(target, CORTEXM_DHCSR);
 	if (target_mem32_read32(target, CORTEXM_DHCSR) & CORTEXM_DHCSR_S_RESET_ST) {
@@ -1144,6 +1162,10 @@ static int cortexm_breakpoint_set(target_s *const target, breakwatch_s *const br
 	breakpoint |= 1U;
 
 	/* Find the first available breakpoint slot */
+	if (priv->base.breakpoints_available == 0U)
+		cortexm_setup_breakwatch_hw(target);
+
+	/* Find the first available breakpoint slot */
 	uint32_t slot = 0U;
 	for (; slot < priv->base.breakpoints_available; ++slot) {
 		if (!(priv->base.breakpoints_mask & (1U << slot)))
@@ -1164,6 +1186,9 @@ static int cortexm_breakpoint_set(target_s *const target, breakwatch_s *const br
 static int cortexm_watchpoint_set(target_s *const target, breakwatch_s *const breakwatch)
 {
 	cortexm_priv_s *const priv = target->priv;
+
+	if (priv->base.watchpoints_available == 0U)
+		cortexm_setup_breakwatch_hw(target);
 
 	/* Find the first available watchpoint slot */
 	uint32_t slot = 0U;
@@ -1191,11 +1216,44 @@ static int cortexm_watchpoint_set(target_s *const target, breakwatch_s *const br
 	return 0;
 }
 
+/*
+ * Software breakpoints are implemented by replacing the instruction at the
+ * requested address with a Thumb BKPT (0xbe00). The original instruction is
+ * kept in breakwatch->reserved so it can be restored when the breakpoint is
+ * cleared. Note that writing to a code address requires the memory write path
+ * to handle flash/nor patching, which cortexm_mem_write() does.
+ */
+static int cortexm_soft_breakpoint_set(target_s *const target, breakwatch_s *const breakwatch)
+{
+	const target_addr32_t addr = breakwatch->addr & ~1U;
+	const uint16_t original = target_mem32_read16(target, addr);
+
+	const uint16_t bkpt = 0xbe00U;
+	if (target_mem32_write(target, addr, &bkpt, sizeof(bkpt)))
+		return -1;
+
+	breakwatch->reserved[0] = original;
+	return 0;
+}
+
+static int cortexm_soft_breakpoint_clear(target_s *const target, breakwatch_s *const breakwatch)
+{
+	const target_addr32_t addr = breakwatch->addr & ~1U;
+	const uint16_t original = (uint16_t)(breakwatch->reserved[0] & 0xffffU);
+
+	if (target_mem32_write(target, addr, &original, sizeof(original)))
+		return -1;
+	return 0;
+}
+
 static int cortexm_breakwatch_set(target_s *const target, breakwatch_s *const breakwatch)
 {
 	switch (breakwatch->type) {
 	case TARGET_BREAK_HARD:
 		return cortexm_breakpoint_set(target, breakwatch);
+
+	case TARGET_BREAK_SOFT:
+		return cortexm_soft_breakpoint_set(target, breakwatch);
 
 	case TARGET_WATCH_WRITE:
 	case TARGET_WATCH_READ:
@@ -1212,7 +1270,9 @@ static int cortexm_breakwatch_clear(target_s *const target, breakwatch_s *const 
 	const uint32_t slot = breakwatch->reserved[0];
 
 	switch (breakwatch->type) {
-	case TARGET_BREAK_HARD:
+	case TARGET_BREAK_SOFT:
+		return cortexm_soft_breakpoint_clear(target, breakwatch);
+	case TARGET_BREAK_HARD: {
 		/* Unmark the slot this breakpoint uses as used */
 		priv->base.breakpoints_mask &= ~(1U << slot);
 		/*
@@ -1223,6 +1283,7 @@ static int cortexm_breakwatch_clear(target_s *const target, breakwatch_s *const 
 		 */
 		target_mem32_write32(target, CORTEXM_FPB_COMP(slot), 0U);
 		return 0;
+	}
 	case TARGET_WATCH_WRITE:
 	case TARGET_WATCH_READ:
 	case TARGET_WATCH_ACCESS:

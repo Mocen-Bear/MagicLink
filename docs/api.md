@@ -220,3 +220,6 @@ node scripts/api-flash.mjs http://192.168.4.1 path/to/firmware.elf
 - 烧录失败不续传，必须重新创建任务。
 - 采样器只有 1 个；烧录、复位、断开或 `target_epoch` 变化后失效，需要客户端重新创建。
 - 2026-12-18 新增的观察者、维护事件和 `target_execution` 仅完成主机自动化测试与前端构建；尚无上板验证记录，不能据此声称观察席位在真实并发连接、升级广播或 STM32 运行态查询上的行为已通过实测。
+
+
+当前完整工程位于 E:\\agents\\opencode\\ESP32\\MagicLink-Project，包含已实现功能和操作说明，直接看该目录的 README.md。

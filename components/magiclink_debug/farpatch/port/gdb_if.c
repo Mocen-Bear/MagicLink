@@ -133,6 +133,14 @@ IRAM_ATTR unsigned char gdb_if_getchar_to(int timeout)
 	void *ptr = pvTaskGetThreadLocalStoragePointer(NULL, GDB_TLS_INDEX);
 	assert(ptr);
 	verify_magic(ptr);
+	/*
+	 * A TCP timeout is normal inside a running GDB session: only the
+	 * function pointer used by target_poll may call this, and it is
+	 * called with timeout 0. The fd is therefore likely not ready and
+	 * the idle target must keep running. The old code raised an
+	 * EXCEPTION_NETWORK from inside gdb_poll_target(), which tore down
+	 * the session on the first poll before the first packet was read.
+	 */
 	return gdb_wifi_if_getchar_to(ptr, timeout);
 }
 

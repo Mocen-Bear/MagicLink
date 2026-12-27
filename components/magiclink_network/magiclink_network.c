@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "dns_redirect.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -14,7 +15,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 
-#define CONFIG_VERSION 1
+#define CONFIG_VERSION 2
 #define APPLY_BIT 1u
 #define CONNECT_BIT 2u
 #define MAX_SCAN_RESULTS 24
@@ -26,6 +27,7 @@ typedef struct {
   char sta_ssid[33];
   char sta_password[64];
   uint8_t sta_enabled;
+  uint8_t ap_channel;
 } network_config_t;
 
 static const char *TAG = "magiclink_network";
@@ -43,15 +45,37 @@ static bool s_connecting;
 static char s_device_id[7];
 static esp_err_t s_last_apply_error;
 
+/* Default AP channel: distribute boards across 1/6/11 using the low bits of
+ * the per-board device id so a fleet of APs does not all collide on channel 6. */
+static uint8_t default_channel(const char *id) {
+  unsigned hash = 0;
+  for (const char *p = id; p && *p; ++p)
+    hash = hash * 31U + (unsigned char)*p;
+  static const uint8_t channels[3] = {1, 6, 11};
+  return channels[hash % 3U];
+}
+
+/* ---- 修改热点名称 / 密码的唯一位置 ------------------------------------
+ * 想改默认热点名：把 MAGICLINK_AP_SSID 改成你要的名字（最多 32 个字符）。
+ * 想改默认密码：把 MAGICLINK_AP_PASSWORD 改成你要的密码（8~63 个字符）。
+ * 这两个宏只决定“出厂默认值”；已经运行过的板子会把旧值存在 NVS 里，
+ * 这时要用网页“设备 → 网络”或 PUT /api/v1/network 改，或者擦除 NVS。
+ * -------------------------------------------------------------------- */
+#define MAGICLINK_AP_SSID "MagicLink"
+#define MAGICLINK_AP_PASSWORD "magiclink"
+
 static void defaults(network_config_t *config) {
   memset(config, 0, sizeof(*config));
   config->version = CONFIG_VERSION;
-  snprintf(config->ap_ssid, sizeof(config->ap_ssid), "MagicLink-%s", s_device_id);
-  memcpy(config->ap_password, "magiclink", sizeof("magiclink"));
+  snprintf(config->ap_ssid, sizeof(config->ap_ssid), "%s", MAGICLINK_AP_SSID);
+  memcpy(config->ap_password, MAGICLINK_AP_PASSWORD, sizeof(MAGICLINK_AP_PASSWORD));
+  config->ap_channel = default_channel(s_device_id);
 }
 
 static bool config_valid(const network_config_t *config) {
   if (config->version != CONFIG_VERSION || config->sta_enabled > 1)
+    return false;
+  if (config->ap_channel < 1 || config->ap_channel > 13)
     return false;
   size_t ap_ssid_len = strnlen(config->ap_ssid, sizeof(config->ap_ssid));
   size_t ap_pass_len = strnlen(config->ap_password, sizeof(config->ap_password));
@@ -80,16 +104,24 @@ static esp_err_t apply(const network_config_t *config) {
   memcpy(ap.ap.ssid, config->ap_ssid, ssid_length);
   memcpy(ap.ap.password, config->ap_password, strlen(config->ap_password));
   ap.ap.ssid_len = ssid_length;
-  ap.ap.channel = 6;
+  ap.ap.channel = config->ap_channel;
   ap.ap.max_connection = 4;
   ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
-  ap.ap.pmf_cfg.capable = true;
-  memcpy(sta.sta.ssid, config->sta_ssid, strlen(config->sta_ssid));
-  memcpy(sta.sta.password, config->sta_password, strlen(config->sta_password));
-  sta.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+  ap.ap.pmf_cfg.required = false;
+  /* Explicit 802.11 basics: a zeroed struct otherwise leaves these at 0,
+   * which makes the AP stop advertising after the first manager idle pass. */
+  ap.ap.ssid_hidden = 0;
+  ap.ap.beacon_interval = 100;
+  ap.ap.dtim_period = 1;
   esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &ap);
-  if (err == ESP_OK)
+  /* Only touch the STA interface when it exists (APSTA / STA mode). In pure AP
+   * mode esp_wifi_set_config(WIFI_IF_STA) returns ESP_ERR_WIFI_MODE. */
+  if (err == ESP_OK && config->sta_enabled) {
+    memcpy(sta.sta.ssid, config->sta_ssid, strlen(config->sta_ssid));
+    memcpy(sta.sta.password, config->sta_password, strlen(config->sta_password));
+    sta.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     err = esp_wifi_set_config(WIFI_IF_STA, &sta);
+  }
   return err;
 }
 
@@ -107,6 +139,9 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     ESP_LOGW(TAG, "AP stopped");
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_START) {
     ESP_LOGI(TAG, "AP started");
+    /* SoftAP comes up per config apply; the DNS redirect task is idempotent
+     * and only starts listening once. */
+    magiclink_dns_server_start(s_ap);
   }
   xSemaphoreGive(s_lock);
   /* Retry on the worker's interval, not in this callback (no reconnect storm). */
@@ -175,6 +210,14 @@ static void worker(void *arg) {
         ESP_LOGD(TAG, "STA connect deferred: %s", esp_err_to_name(err));
       }
     }
+    /* Runtime heartbeat: confirms the soft-AP is still alive and on which
+     * primary channel it is actually transmitting. */
+    {
+      uint8_t primary = 0;
+      wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+      if (esp_wifi_get_channel(&primary, &second) == ESP_OK)
+        ESP_LOGI(TAG, "AP heartbeat: channel=%u second=%d", (unsigned)primary, (int)second);
+    }
   }
 }
 
@@ -209,6 +252,7 @@ esp_err_t magiclink_network_init(void) {
   if (s_ap == NULL || s_sta == NULL)
     return ESP_ERR_NO_MEM;
   wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+  init.nvs_enable = 0; /* keep radio config in RAM; only our own blob lives in NVS */
   err = esp_wifi_init(&init);
   if (err != ESP_OK)
     return err;
@@ -220,19 +264,35 @@ esp_err_t magiclink_network_init(void) {
     return err;
   err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
   if (err == ESP_OK)
-    err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    err = esp_wifi_set_mode(s_config.sta_enabled ? WIFI_MODE_APSTA : WIFI_MODE_AP);
+  if (err != ESP_OK)
+    ESP_LOGE(TAG, "set_mode failed: %s", esp_err_to_name(err));
   if (err == ESP_OK)
     err = apply(&s_config);
+  if (err != ESP_OK)
+    ESP_LOGE(TAG, "apply failed: %s", esp_err_to_name(err));
   if (err == ESP_OK)
     err = esp_wifi_start();
   if (err == ESP_OK)
     esp_wifi_set_ps(WIFI_PS_NONE);
+  /* NOTE: do NOT call esp_wifi_set_bandwidth() right after esp_wifi_start().
+   * It makes the driver stop and re-start the soft-AP (WIFI_EVENT_AP_STOP),
+   * which resets the 802.11 stack and leaves the BSS intermittently
+   * unscannable. Bandwidth stays at the HT20 default. */
   if (err != ESP_OK)
     return err;
+  {
+    wifi_config_t actual = {0};
+    if (esp_wifi_get_config(WIFI_IF_AP, &actual) == ESP_OK)
+      ESP_LOGI(TAG, "AP config: ssid=%s channel=%u authmode=%d",
+               (const char *)actual.ap.ssid, (unsigned)actual.ap.channel, (int)actual.ap.authmode);
+  }
   if (xTaskCreate(worker, "ml_network", 4096, NULL, 4, &s_worker) != pdPASS)
     return ESP_ERR_NO_MEM;
   xTaskNotify(s_worker, CONNECT_BIT, eSetBits);
   ESP_LOGI(TAG, "AP %s started; STA configuration %s", s_config.ap_ssid, s_config.sta_enabled ? "enabled" : "disabled");
+  /* Answer DNS for the UI host name and tell DHCP clients to use us. */
+  magiclink_dns_server_start(s_ap);
   return ESP_OK;
 }
 
@@ -268,6 +328,7 @@ esp_err_t magiclink_network_get(cJSON **result) {
   cJSON_AddBoolToObject(root, "pending", pending);
   cJSON_AddStringToObject(root, "last_apply_error", esp_err_to_name(error));
   cJSON_AddStringToObject(ap, "ssid", config.ap_ssid);
+  cJSON_AddNumberToObject(ap, "channel", config.ap_channel);
   cJSON_AddStringToObject(ap, "ip", ap_ip);
   cJSON_AddBoolToObject(ap, "password_set", config.ap_password[0] != 0);
   cJSON_AddBoolToObject(sta, "enabled", config.sta_enabled);
@@ -289,6 +350,17 @@ static bool update_text(const cJSON *obj, const char *key, char *dest, size_t ca
   return true;
 }
 
+static bool update_channel(const cJSON *obj, uint8_t *dest) {
+  const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, "channel");
+  if (item == NULL)
+    return true;
+  if (!cJSON_IsNumber(item) || item->valuedouble < 1 || item->valuedouble > 13 ||
+      item->valuedouble != (double)(int)item->valuedouble)
+    return false;
+  *dest = (uint8_t)(int)item->valuedouble;
+  return true;
+}
+
 esp_err_t magiclink_network_set(const cJSON *body) {
   if (!cJSON_IsObject(body) || s_lock == NULL)
     return ESP_ERR_INVALID_ARG;
@@ -305,7 +377,8 @@ esp_err_t magiclink_network_set(const cJSON *body) {
   bool valid = true;
   if (ap)
     valid = update_text(ap, "ssid", config.ap_ssid, sizeof(config.ap_ssid)) &&
-            update_text(ap, "password", config.ap_password, sizeof(config.ap_password));
+            update_text(ap, "password", config.ap_password, sizeof(config.ap_password)) &&
+            update_channel(ap, &config.ap_channel);
   if (sta) {
     const cJSON *enabled = cJSON_GetObjectItemCaseSensitive(sta, "enabled");
     const cJSON *forget = cJSON_GetObjectItemCaseSensitive(sta, "forget");
